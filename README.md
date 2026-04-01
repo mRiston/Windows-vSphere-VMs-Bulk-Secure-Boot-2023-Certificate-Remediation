@@ -232,7 +232,8 @@ $cred = Get-Credential  # Admin account with guest OS access
 # Assess all VMs - hypervisor-level data only (no guest credentials needed)
 .\FixSecureBootBulk.ps1 -Assess
 
-# Assess all VMs - full data including cert status, registry, and event log
+# Assess all VMs - full data including guest boot mode, Secure Boot confirmation,
+# cert status, registry, and event log
 .\FixSecureBootBulk.ps1 -Assess -GuestCredential $cred
 
 # Upgrade hardware version to meet the version 21 requirement (snapshot taken by default)
@@ -650,7 +651,8 @@ The `-Assess` switch runs a read-only inventory pass against all target VMs. No 
 
 - VM hardware version and whether it meets the version 21 minimum for KEK regeneration
 - ESXi host name and version
-- Firmware type (EFI vs BIOS) and Secure Boot enabled state
+- Hypervisor-side firmware type (EFI vs BIOS), Secure Boot enabled state, and whether VMware is configured for Secure Boot
+- Guest-side boot mode reported by Windows (`UEFI` vs `Legacy`) and Secure Boot confirmation from Windows itself via `Confirm-SecureBootUEFI` and `UEFISecureBootEnabled`
 - Presence of `.nvram_old` file and `Pre-SecureBoot-Fix` snapshot (indicates a remediation is in progress or pending cleanup)
 - Datastore name, free space, capacity, and estimated snapshot size per VM (see Datastore Space Check below)
 - KEK 2023, DB 2023, and PK status (requires `-GuestCredential`)
@@ -665,7 +667,8 @@ If `-GuestCredential` is omitted, only hypervisor-level data is collected (hardw
 # Hypervisor-level data only
 .\FixSecureBootBulk.ps1 -Assess
 
-# Full assessment including guest cert and registry status
+# Full assessment including guest boot mode, Secure Boot confirmation,
+# guest cert status, and registry status
 .\FixSecureBootBulk.ps1 -Assess -GuestCredential $cred
 
 # Assess specific VMs

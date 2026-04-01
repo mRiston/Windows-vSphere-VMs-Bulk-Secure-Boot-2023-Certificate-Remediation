@@ -276,7 +276,7 @@ param(
     [switch]$UpgradeHardware
 )
 
-$ScriptVersion = "v1.7.1 / 2026-03-30"
+$ScriptVersion = "v1.7.2 / 2026-04-01"
 
 # =============================================================================
 # PARAMETER VALIDATION
@@ -1130,6 +1130,34 @@ $WarningPreference     = 'SilentlyContinue'
 $ProgressPreference    = 'SilentlyContinue'
 $r = @{}
 
+# Guest firmware / Secure Boot runtime state
+try {
+    $firmwareInfo = Get-ComputerInfo -Property BiosFirmwareType -EA Stop
+    $r["GuestFirmwareType"] = if ($firmwareInfo.BiosFirmwareType) {
+        $firmwareInfo.BiosFirmwareType.ToString()
+    } else {
+        "Unknown"
+    }
+} catch {
+    $r["GuestFirmwareType"] = "CheckFailed"
+}
+
+try {
+    $r["SecureBootConfirmed"] = (Confirm-SecureBootUEFI -EA Stop).ToString()
+} catch {
+    $r["SecureBootConfirmed"] = "CheckFailed"
+    $r["SecureBootConfirmError"] = if ($_.Exception.Message) { $_.Exception.Message } else { "Unknown error" }
+}
+
+try {
+    $uefiSbVal = Get-ItemPropertyValue `
+        -Path "HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State" `
+        -Name "UEFISecureBootEnabled" -EA Stop
+    $r["UEFISecureBootEnabled"] = [string]$uefiSbVal
+} catch {
+    $r["UEFISecureBootEnabled"] = "CheckFailed"
+}
+
 # Registry
 $regPath = "HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot"
 $svcPath = "$regPath\Servicing"
@@ -1593,6 +1621,7 @@ if ($Assess) {
             ESXiVersion      = if ($vmHost) { $vmHost.Version } else { "" }
             Firmware         = $firmware
             SecureBoot       = if ($firmware -eq "efi") { $sbEnabled.ToString() } else { "N/A (BIOS)" }
+            VMwareConfiguredForSecureBoot = (($firmware -eq "efi") -and $sbEnabled).ToString()
             NvramOldExists   = $hasNvramOld
             SnapshotExists   = $hasSnapshot
             Datastore        = $dsInfo.Datastore
@@ -1601,6 +1630,9 @@ if ($Assess) {
             SnapshotEstimateGB = $dsInfo.EstimateGB
             DSSpaceOK        = $dsInfo.Sufficient
             # Guest-level (populated below if credentials provided and VM accessible)
+            GuestFirmwareType   = "Not collected"
+            SecureBootConfirmed = "Not collected"
+            UEFISecureBootEnabled = "Not collected"
             KEK_2023         = "Not collected"
             DB_2023          = "Not collected"
             PK_Status        = "Not collected"
@@ -1657,6 +1689,9 @@ if ($Assess) {
                 $aData = $aOut.ScriptOutput.Trim() | ConvertFrom-Json
                 if ($null -eq $aData) { throw "Guest script returned no output - check VMware Tools version and guest PowerShell execution policy" }
 
+                $row.GuestFirmwareType   = if ($aData.GuestFirmwareType) { $aData.GuestFirmwareType } else { "Unknown" }
+                $row.SecureBootConfirmed = if ($aData.SecureBootConfirmed) { $aData.SecureBootConfirmed } else { "Unknown" }
+                $row.UEFISecureBootEnabled = if ($aData.UEFISecureBootEnabled) { $aData.UEFISecureBootEnabled } else { "Unknown" }
                 $row.KEK_2023         = $aData.KEK_2023
                 $row.DB_2023          = $aData.DB_2023
                 $row.PK_Status        = $aData.PK_Status
@@ -1664,6 +1699,7 @@ if ($Assess) {
                 $row.AvailableUpdates = $aData.AvailableUpdates
                 $row.UEFICA2023Error  = if ($aData.UEFICA2023ErrorExists -eq "True") { "ERROR ($($aData.UEFICA2023ErrorValue))" } else { "" }
                 if ($aData.UEFICA2023ErrorEvent) { $row.Notes += "UEFICA2023ErrorEvent: $($aData.UEFICA2023ErrorEvent). " }
+                if ($aData.SecureBootConfirmError) { $row.Notes += "Confirm-SecureBootUEFI: $($aData.SecureBootConfirmError). " }
                 $row.Evt1036 = $aData.Evt1036; $row.Evt1043 = $aData.Evt1043
                 $row.Evt1044 = $aData.Evt1044; $row.Evt1045 = $aData.Evt1045
                 $row.Evt1795 = $aData.Evt1795; $row.Evt1797 = $aData.Evt1797
@@ -1674,6 +1710,8 @@ if ($Assess) {
 
                 Write-Host "  UEFICA2023Status : $($row.UEFICA2023Status)" -ForegroundColor $(switch ($row.UEFICA2023Status.ToLower()) { "updated" {"Green"} "in progress" {"Yellow"} default {"Red"} })
                 Write-Host "  AvailableUpdates : $($row.AvailableUpdates)"
+                $guestSbColor = if ($row.SecureBootConfirmed -eq "True" -and $row.GuestFirmwareType -match "Uefi") { "Green" } elseif ($row.SecureBootConfirmed -eq "False") { "Yellow" } else { "Gray" }
+                Write-Host "  Guest FW / SB: $($row.GuestFirmwareType) | Confirm-SecureBootUEFI: $($row.SecureBootConfirmed) | UEFISecureBootEnabled: $($row.UEFISecureBootEnabled)" -ForegroundColor $guestSbColor
                 Write-Host "  KEK 2023 : $($row.KEK_2023) | DB 2023: $($row.DB_2023) | PK: $($row.PK_Status)"
                 Write-Host "  Evt1808  : $($row.Evt1808) | Evt1799: $($row.Evt1799) | Evt1801: $($row.Evt1801) | Evt1803: $($row.Evt1803) | Evt1795: $($row.Evt1795)"
                 if ($row.UEFICA2023Error) { Write-Host "  RegError : $($row.UEFICA2023Error)" -ForegroundColor Red }
@@ -1695,6 +1733,10 @@ if ($Assess) {
         if ($firmware -ne "efi")                               { $actions.Add("N/A - BIOS") }
         elseif ($sbEnabled -eq $false)                         { $actions.Add("Enable Secure Boot") }
         else {
+            if ($row.GuestFirmwareType -eq "Legacy")               { $actions.Add("Guest booted in BIOS/Legacy mode") }
+            if ($row.SecureBootConfirmed -eq "False")              { $actions.Add("Guest Secure Boot is OFF") }
+            if ($row.SecureBootConfirmed -eq "CheckFailed")        { $actions.Add("Verify guest Secure Boot manually") }
+            if ($row.UEFISecureBootEnabled -eq "0")                { $actions.Add("Guest registry says Secure Boot is OFF") }
             if ($hwVerNum -lt 21)                              { $actions.Add("Upgrade HW version") }
             if ($row.UEFICA2023Status -notin @("updated","Not collected")) {
                 if ($row.KEK_2023 -eq "False" -or $row.DB_2023 -eq "False") { $actions.Add("Rename NVRAM + run cert update") }
@@ -1706,7 +1748,9 @@ if ($Assess) {
             if ($row.Evt1802 -eq "True")                                          { $actions.Add("OEM firmware update (Evt 1802)") }
             if ($row.Evt1795 -eq "True")                                          { $actions.Add("OEM firmware update (Evt 1795)") }
             if ($row.Evt1797 -eq "True")                                          { $actions.Add("Boot manager update failed (Evt 1797) - check firmware") }
-            if ($actions.Count -eq 0 -and $row.UEFICA2023Status -eq "updated") { $actions.Add("None - complete") }
+            if ($actions.Count -eq 0 -and $row.UEFICA2023Status -eq "updated" -and $row.SecureBootConfirmed -eq "True" -and $row.GuestFirmwareType -match "Uefi") {
+                $actions.Add("None - complete")
+            }
             elseif ($actions.Count -eq 0 -and $row.UEFICA2023Status -eq "Not collected") { $actions.Add("Run with -GuestCredential for full assessment") }
         }
         $row.ActionNeeded = $actions -join " | "
@@ -1719,7 +1763,8 @@ if ($Assess) {
     Write-Host "ASSESS SUMMARY" -ForegroundColor White
     Write-Host "$('='*60)" -ForegroundColor White
     $assessReport | Format-Table VMName, PowerState, HWVersion, HWVersionOK, ESXiVersion,
-        SecureBoot, Datastore, DSFreeGB, SnapshotEstimateGB, DSSpaceOK,
+        Firmware, SecureBoot, VMwareConfiguredForSecureBoot, GuestFirmwareType, SecureBootConfirmed,
+        UEFISecureBootEnabled, Datastore, DSFreeGB, SnapshotEstimateGB, DSSpaceOK,
         KEK_2023, DB_2023, PK_Status, UEFICA2023Status,
         UEFICA2023Error, Evt1808, BitLockerActive, ActionNeeded -AutoSize
 
@@ -2348,6 +2393,10 @@ foreach ($vm in $vms) {
 
     $row = [PSCustomObject]@{
         VMName              = $currentVMName
+        VMwareConfiguredForSecureBoot = (($vm.ExtensionData.Config.Firmware -eq "efi") -and $vm.ExtensionData.Config.BootOptions.EfiSecureBootEnabled)
+        GuestFirmwareType   = "Not checked"
+        SecureBootConfirmed = "Not checked"
+        UEFISecureBootEnabled = "Not checked"
         SnapshotCreated     = $false
         BitLockerSkipped    = $false
         BitLockerKeysBacked = $false
@@ -2485,12 +2534,21 @@ foreach ($vm in $vms) {
                 if ($preJson) {
                     $pre = $preJson | ConvertFrom-Json
 
+                    $row.GuestFirmwareType   = if ($pre.GuestFirmwareType) { $pre.GuestFirmwareType } else { "Unknown" }
+                    $row.SecureBootConfirmed = if ($pre.SecureBootConfirmed) { $pre.SecureBootConfirmed } else { "Unknown" }
+                    $row.UEFISecureBootEnabled = if ($pre.UEFISecureBootEnabled) { $pre.UEFISecureBootEnabled } else { "Unknown" }
+
                     $certsDone = ($pre.UEFICA2023Status -eq "updated" -or $pre.AvailableUpdates -eq "0x4000")
                     $nvramGood = ($pre.KEK_2023 -eq "True" -and $pre.DB_2023 -eq "True")
                     $halfwayThere = ($nvramGood -and $pre.AvailableUpdates -eq "0x4100")
                     $pkGoodAlready = ($pre.PK_Status -in @("Valid_WindowsOEM","Valid_Microsoft"))
+                    $guestSbReady = ($row.SecureBootConfirmed -eq "True" -and $row.GuestFirmwareType -match "Uefi" -and $row.UEFISecureBootEnabled -ne "0")
 
-                    if ($certsDone -and ($pkGoodAlready -or -not $PKDerPath)) {
+                    if (-not $guestSbReady) {
+                        $row.Notes += "Guest Secure Boot state is not fully confirmed (FW=$($row.GuestFirmwareType); Confirm-SecureBootUEFI=$($row.SecureBootConfirmed); UEFISecureBootEnabled=$($row.UEFISecureBootEnabled)). "
+                    }
+
+                    if ($certsDone -and $guestSbReady -and ($pkGoodAlready -or -not $PKDerPath)) {
                         $entryStep = "allDone"
                         Write-Host "  [Pre] Already complete - skipping VM." -ForegroundColor Green
                         $row.FinalStatus    = "Updated"
@@ -3109,7 +3167,8 @@ foreach ($vm in $vms) {
 Write-Host "`n$('='*60)" -ForegroundColor White
 Write-Host "SUMMARY" -ForegroundColor White
 Write-Host "$('='*60)" -ForegroundColor White
-$report | Format-Table VMName, SnapshotCreated, BitLockerKeysBacked, BitLockerSuspended,
+$report | Format-Table VMName, VMwareConfiguredForSecureBoot, GuestFirmwareType, SecureBootConfirmed,
+    UEFISecureBootEnabled, SnapshotCreated, BitLockerKeysBacked, BitLockerSuspended,
     NVRAMRenamed, HWUpgraded, KEK_AfterNVRAM, UpdateTriggered, KEK_2023, DB_2023,
     FinalStatus, UEFICA2023Error, Evt1036, Evt1043, Evt1044, Evt1045,
     Evt1795, Evt1797, Evt1799, Evt1800, Evt1801, Evt1802, Evt1803, Evt1808,
